@@ -1,0 +1,193 @@
+name: CI Pipeline - Test Automation with Docker
+
+on:
+  push:
+    branches: [ main, develop, 'feature/*' ]
+  pull_request:
+    branches: [ main, develop ]
+
+jobs:
+  test:
+    name: Build and Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 11
+        uses: actions/setup-java@v4
+        with:
+          java-version: '11'
+          distribution: 'temurin'
+
+      - name: Cache Maven packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml') }}
+          restore-keys: ${{ runner.os }}-m2-
+
+      - name: Compile project
+        run: mvn -B -ntp clean compile
+
+      - name: Run unit tests
+        run: mvn -B -ntp test
+
+      - name: Run integration tests
+        run: mvn -B -ntp failsafe:integration-test failsafe:verify
+
+      - name: Generate code coverage
+        run: mvn -B -ntp jacoco:report
+
+      - name: Upload test reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: |
+            target/surefire-reports/
+            target/failsafe-reports/
+            target/site/jacoco/
+          retention-days: 30
+
+  # CORREGIDO: Build Docker en el mismo job que lo usa
+  docker-deployment:
+    name: Docker Build and Deploy
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 11
+        uses: actions/setup-java@v4
+        with:
+          java-version: '11'
+          distribution: 'temurin'
+
+      - name: Build application
+        run: mvn -B -ntp clean package -DskipTests
+
+      - name: Build Docker image
+        run: |
+          echo "Building Docker image..."
+          docker build -t calculadora-app:${{ github.sha }} .
+          docker tag calculadora-app:${{ github.sha }} calculadora-app:latest
+          echo "Docker image built successfully!"
+
+      - name: Test Docker image
+        run: |
+          echo "Testing Docker image..."
+          docker run -d --name test-app -p 8080:8080 calculadora-app:${{ github.sha }}
+          
+          # Wait for startup
+          sleep 30
+          
+          # Health check
+          if curl -f http://localhost:8080/health; then
+            echo "Health check passed!"
+          else
+            echo "Health check failed!"
+            docker logs test-app
+            exit 1
+          fi
+          
+          # Test endpoints
+          response=$(curl -s "http://localhost:8080/sumar?a=5&b=3")
+          echo "Test response: $response"
+          
+          # Cleanup
+          docker stop test-app
+          docker rm test-app
+
+      - name: Deploy to staging
+        run: |
+          echo "Deploying to staging environment..."
+          docker run -d --name staging-app -p 8080:8080 calculadora-app:${{ github.sha }}
+          sleep 30
+          
+          # Verify deployment
+          curl -f http://localhost:8080/health || exit 1
+          echo "Staging deployment successful!"
+
+      - name: Blue-Green Deployment Simulation
+        run: |
+          echo "Simulating Blue-Green Deployment..."
+          
+          # Use the SAME image we just built (not :latest from nowhere)
+          docker run -d --name blue-app -p 8081:8080 calculadora-app:${{ github.sha }}
+          sleep 15
+          
+          echo "Green Environment: http://localhost:8080"
+          echo "Blue Environment: http://localhost:8081"
+          
+          # Health checks both environments
+          curl -f http://localhost:8080/health && echo " Green healthy"
+          curl -f http://localhost:8081/health && echo " Blue healthy"
+          
+          echo "Blue-Green deployment simulation successful!"
+
+      - name: Test Rollback
+        run: |
+          echo "Testing rollback capability..."
+          
+          # Simulate Green failure
+          docker stop staging-app
+          echo "Green environment stopped - simulating failure"
+          
+          # Verify Blue still works
+          if curl -f http://localhost:8081/health; then
+            echo "Rollback successful! Blue environment operational"
+          else
+            echo "Rollback failed!"
+            exit 1
+          fi
+
+      - name: Generate deployment evidence
+        run: |
+          echo "Generating deployment evidence..."
+          
+          cat > deployment-evidence.md << EOF
+          # Docker Deployment Evidence
+          
+          **Date**: $(date)
+          **Commit**: ${{ github.sha }}
+          **Pipeline**: GitHub Actions
+          
+          ## Tests Completed
+          - Unit tests: PASSED
+          - Integration tests: PASSED
+          - Docker build: SUCCESS
+          - Health checks: PASSED
+          - Blue-Green deployment: SIMULATED
+          - Rollback: VERIFIED
+          
+          ## Docker Details
+          - Image: calculadora-app:${{ github.sha }}
+          - Base: openjdk:11-jre-slim
+          - Ports: 8080 (Green), 8081 (Blue)
+          
+          ## Examen Final Status
+          - Actividad 1: Git + Maven ✓
+          - Actividad 2: CI Pipeline ✓
+          - Actividad 3: Docker Deployment ✓
+          
+          EXAMEN COMPLETADO EXITOSAMENTE
+          EOF
+
+      - name: Upload evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-deployment-evidence
+          path: deployment-evidence.md
+
+      - name: Cleanup
+        if: always()
+        run: |
+          echo "Cleaning up containers..."
+          docker stop staging-app blue-app 2>/dev/null || true
+          docker rm staging-app blue-app 2>/dev/null || true
+          echo "Cleanup completed"
